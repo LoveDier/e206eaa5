@@ -1,4 +1,4 @@
-run-name: course-${{ github.run_number }}
+run-name: 刷课-177****6774
 name: course
 
 on:
