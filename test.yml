@@ -1,5 +1,5 @@
-run-name: 刷课-${{ github.run_number }}
-name: 刷课
+run-name: course-${{ github.run_number }}
+name: course
 
 on:
   workflow_dispatch:      # 只保留手动/API 触发，去掉 push
@@ -21,7 +21,7 @@ jobs:
       - name: 3. 安装依赖
         run: pip install -r ./requirements.txt
 
-      - name: 4. 恢复答题缓存
+      - name: 4. 恢复缓存
         uses: actions/cache@v4
         with:
           path: cache.json
@@ -56,7 +56,7 @@ jobs:
           EOF
           rm -f config.ini.bak
 
-      - name: 6. 开始刷课
+      - name: 6. couse
         env:
           CHAOXING_USERNAME: ${{ secrets.CHAOXING_USERNAME }}
           CHAOXING_PASSWORD: ${{ secrets.CHAOXING_PASSWORD }}
