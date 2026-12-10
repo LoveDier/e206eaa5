@@ -13,6 +13,10 @@
 说明：--all 不再需要手动传 --enc。脚本会自动走
 「stucoursemiddle 302 跳转 → 课程页 #workEnc」两步拿到作业列表 enc，
 并**实测能拉出列表后**才缓存到 .homework_enc.json。--enc 仅作手动覆盖。
+
+提交门禁：带 --submit 时，**所有题目都作答成功才提交**。只要有一题没答上
+（题库未命中 / 答案为空 / 含附件或上传组件的复杂题被跳过 / 复合题有小问为空），
+整份作业都不提交，并列出具体是哪几题、为什么。确需强制提交加 --force。
 """
 import argparse
 import html as H
@@ -37,6 +41,7 @@ TYPE_MAP = {
     "论述题": "shortanswer", "名词解释": "shortanswer", "其他": "shortanswer",
 }
 ENC_CACHE = ".homework_enc.json"
+FORCE_SUBMIT = False   # --force：有未作答题时仍提交（默认 False = 全答上才提交）
 HOST = "https://mooc1.chaoxing.com"
 
 
@@ -121,6 +126,8 @@ def parse_args():
     p.add_argument("--host", help="作业模块域名，默认从种子链接推断，例如 https://mooc1.xuexitong.com")
     p.add_argument("--title", help="只做标题包含这些关键字的作业，多个用逗号分隔，例如：第三次作业")
     p.add_argument("--no-cache", action="store_true", help="关闭答题缓存")
+    p.add_argument("--force", action="store_true",
+                   help="即使有未作答/含附件跳过的题也提交（默认：全答上才提交）")
     return p.parse_args()
 
 
@@ -344,6 +351,88 @@ def transcribe_media(sess, cx, host, objectid, asr):
             pass
 
 
+# 题目里出现这些标记，就认为"含附件/太复杂"，直接不作答（宁可整份不交）
+_COMPLEX_ATTR_RE = re.compile(
+    r'(?:class|id|name)\s*=\s*["\'][^"\']*(?:attach|upload|file-?input|fujian)[^"\']*["\']', re.I)
+_COMPLEX_TEXT = ("上传附件", "附件上传", "插入附件", "点击上传", "拖拽上传", "选择文件", "上传文件")
+
+
+def split_blank_answer(ans, n):
+    """把题库返回的答案切成 n 个空。优先按行，其次按分号/顿号。"""
+    text = str(ans or "")
+    parts = [p.strip() for p in re.split(r"\r?\n", text) if p.strip()]
+    if not parts:
+        return [""] * max(n, 1)
+    if len(parts) == n:
+        return parts
+    if len(parts) == 1 and n > 1:
+        cand = [p.strip() for p in re.split(r"[；;、]", parts[0]) if p.strip()]
+        if len(cand) == n:
+            return cand
+    if len(parts) > n:
+        parts = parts[:n]
+    while len(parts) < n:
+        parts.append("")
+    return parts
+
+
+def clean_formula(s):
+    """填空题按纯文本提交更稳：把 \\ce{}、$...$、\\(...\\) 等公式壳去掉。"""
+    s = str(s or "")
+    s = re.sub(r"\\ce\{([^{}]*)\}", r"\1", s)
+    s = re.sub(r"\$\$?([^$]*)\$\$?", r"\1", s)
+    s = re.sub(r"\\\((.+?)\\\)", r"\1", s)
+    return s.strip()
+
+
+# 填空题作答字段的各种已知命名形式（按空号抓，兼容不同版式/固件）
+_BLANK_FIELD_PATTERNS = (
+    r'answerEditor{qid}(\d+)',        # 新版 UEditor 多空 textarea
+    r'name="answer{qid}(\d+)"',       # 纯 input 多空
+    r'name="answer{qid}_(\d+)"',      # 下划线变体
+    r'name="blank{qid}(\d+)"',        # blank 前缀
+    r'name="tiankong{qid}(\d+)"',     # tiankong 前缀
+)
+
+
+def discover_blank_fields(div, qid):
+    """扫描题目 DOM，返回 [(空号, 字段名), ...]，按空号升序。
+
+    不同页面/固件对填空题的字段命名不一样，这里把已知形式全扫一遍；
+    同一空号若有多个别名（如 blank9991 与 answerEditor9991）会全部保留，
+    提交时每个别名都写一遍，避免押错字段。
+    """
+    html = str(div)
+    found = {}
+    for pat in _BLANK_FIELD_PATTERNS:
+        for m in re.finditer(pat.replace("{qid}", str(qid)), html):
+            idx = int(m.group(1))
+            raw = m.group(0)
+            name = f"answerEditor{qid}{idx}" if raw.startswith("answerEditor") else raw[6:-1]
+            bucket = found.setdefault(idx, [])
+            if name not in bucket:
+                bucket.append(name)
+    pairs = []
+    for idx in sorted(found):
+        for name in found[idx]:
+            pairs.append((idx, name))
+    return pairs
+
+
+def detect_complex_reason(div):
+    """返回非空字符串 = 这题太复杂（含附件/上传组件），应跳过作答。"""
+    html = str(div)
+    low = html.lower()
+    if 'type="file"' in low or "type='file'" in low:
+        return "含文件上传控件"
+    if _COMPLEX_ATTR_RE.search(html):
+        return "含附件/上传组件"
+    for kw in _COMPLEX_TEXT:
+        if kw in html:
+            return f"含「{kw}」"
+    return ""
+
+
 def decode_homework(html_text):
     soup = BeautifulSoup(html_text, "lxml")
     form = soup.find("form")
@@ -382,6 +471,18 @@ def decode_homework(html_text):
             options.append(f"{letter}. {text_with_images(body)}")
         atype = type_values.get(qid, "")
         typename = (div.get("typeName") or "").strip()
+        complex_reason = detect_complex_reason(div)
+        # 填空题的空数：隐藏域 tiankongsize 与「实际发现的字段数」取较大者
+        blanks = 1
+        blank_fields = []
+        if qtype == "completion":
+            blank_fields = discover_blank_fields(div, qid)   # [(空号, 字段名)]
+            try:
+                declared = int(fields.get(f"tiankongsize{qid}", "0") or 0)
+            except (TypeError, ValueError):
+                declared = 0
+            max_idx = max([i for i, _ in blank_fields], default=0)
+            blanks = max(declared, max_idx, 1)
         if atype == "19" or typename in ("听力题", "阅读题"):
             subs = decode_sub_questions(div)
             if subs:
@@ -389,11 +490,14 @@ def decode_homework(html_text):
                     "id": qid, "group": True, "type": "group", "answertype": atype or "19",
                     "title": title or f"复合题 {qid}", "options": "",
                     "subs": subs, "media": group_media_ids(div), "answerField": {},
+                    "complex": complex_reason, "complex_reason": complex_reason,
                 })
                 continue
         questions.append({"id": qid, "type": qtype, "title": title,
                           "options": "\n".join(options), "answerField": {},
-                          "answertype": atype})
+                          "answertype": atype, "blanks": blanks,
+                          "blank_fields": blank_fields,
+                          "complex": complex_reason, "complex_reason": complex_reason})
     return action, fields, questions
 
 
@@ -424,7 +528,15 @@ def submit_homework(sess, cx, tiku, page_html, url, do_submit, host=HOST):
         print("  没有解析到题目（可能已提交或页面结构变了）")
         return None
     asr = load_asr_config()
+    unanswered = []  # [(题号, 标题, 原因)] 只要非空，--submit 时就不提交
     for i, q in enumerate(qs, 1):
+        # 1) 含附件/太复杂的题：直接不作答
+        if q.get("complex"):
+            print(f"   Q{i} 跳过（{q['complex_reason']}）：{q.get('title', '')[:40]}")
+            q.setdefault("answerField", {})[f'answer{q["id"]}'] = ""
+            unanswered.append((i, q.get("title", ""), q["complex_reason"]))
+            continue
+
         if q.get("group"):
             transcript = None
             for oid in q.get("media") or []:
@@ -436,6 +548,7 @@ def submit_homework(sess, cx, tiku, page_html, url, do_submit, host=HOST):
                 print("    （未配置/无法转写音频，听力小题只能按选项语义猜）")
             context = (f"（听力/视频原文：{transcript}）\n" if transcript else "")
             obj = {}
+            blanks = 0
             for j, sub in enumerate(q["subs"], 1):
                 sub_q = dict(sub)
                 sub_q["title"] = context + sub["title"]
@@ -445,17 +558,57 @@ def submit_homework(sess, cx, tiku, page_html, url, do_submit, host=HOST):
                 if sub.get("qtype") == 3:
                     val = str(ans).strip().lower() in ("true", "正确", "对", "1")
                 obj[sub["id"]] = {"type": sub.get("qtype", 0), "answer": val}
-                print(f"   Q{i}.{j} ({sub['type']}) -> {ans}")
+                if not str(ans).strip():
+                    blanks += 1
+                    print(f"   Q{i}.{j} ({sub['type']}) -> [空] 未作答")
+                else:
+                    print(f"   Q{i}.{j} ({sub['type']}) -> {ans}")
             q["answerField"][f'answer{q["id"]}'] = json.dumps([obj], ensure_ascii=False)
+            if blanks:
+                unanswered.append((i, q.get("title", ""), f"复合题有 {blanks} 个小题未作答"))
+        elif q["type"] == "completion":
+            # 填空题：服务端只认 answerEditor{qid}{空号}，必须按空拆开填
+            ans = to_submit_value(tiku.query(dict(q)), q)
+            n = q.get("blanks") or 1
+            parts = split_blank_answer(ans, n)
+            missing = 0
+            shown = []
+            for bi, part in enumerate(parts, 1):
+                txt = clean_formula(part)
+                if not txt.strip():
+                    missing += 1
+                q["answerField"][f"blank{bi}"] = mathfmt.to_html(txt) if MATH_FORMAT else txt
+                shown.append(txt or "[空]")
+            print(f"   Q{i} (填空 x{n}) -> " + " | ".join(str(s)[:28] for s in shown))
+            if missing:
+                unanswered.append((i, q.get("title", ""), f"填空题有 {missing}/{n} 个空未作答"))
         else:
             ans = to_submit_value(tiku.query(dict(q)), q)
-            if q["type"] in ("shortanswer", "completion") and MATH_FORMAT:
+            if q["type"] == "shortanswer" and MATH_FORMAT:
                 ans = mathfmt.to_html(ans)
             q["answerField"][f'answer{q["id"]}'] = ans
-            print(f"   Q{i} ({q['type']}) -> {str(ans)[:120]}")
+            if not str(ans).strip():
+                print(f"   Q{i} ({q['type']}) -> [空] 未作答")
+                unanswered.append((i, q.get("title", ""), "题库未命中 / 答案为空"))
+            else:
+                print(f"   Q{i} ({q['type']}) -> {str(ans)[:120]}")
+
     if not do_submit:
+        if unanswered:
+            print(f"  预览：有 {len(unanswered)} 题不会作答（--submit 时整份都不会提交）")
         print("  预览结束")
         return None
+
+    # 2) 带 --submit 时的硬性门禁：全答上才交
+    if unanswered:
+        print("=" * 60)
+        print(f"  共 {len(unanswered)} 题未作答，按规则【不提交】本次作业：")
+        for idx, title, reason in unanswered:
+            print(f"    Q{idx} {str(title)[:36]} -> {reason}")
+        if not FORCE_SUBMIT:
+            print("  这解释了为什么不交：全部题目作答后才提交。确需强制提交请加 --force")
+            return None
+        print("  已指定 --force，仍继续提交（未作答题目会以空答案提交）")
 
     payload = dict(fields)
     payload["pyFlag"] = ""
@@ -469,8 +622,54 @@ def submit_homework(sess, cx, tiku, page_html, url, do_submit, host=HOST):
             continue
         tl = q.get("answertype") or {"single": "0", "multiple": "1", "completion": "2",
                                        "judgement": "3", "shortanswer": "4"}.get(q["type"], "0")
-        payload[f'answer{q["id"]}'] = q["answerField"][f'answer{q["id"]}']
         payload[f'answertype{q["id"]}'] = tl
+        if q["type"] == "completion":
+            n = q.get("blanks") or 1
+            vals = [q["answerField"].get(f"blank{i}", "") for i in range(1, n + 1)]
+            # a) 先写页面里真实发现的字段（可能是 answer{qid}1 / blank{qid}1 等变体）
+            for idx, name in (q.get("blank_fields") or []):
+                if 1 <= idx <= len(vals):
+                    payload[name] = vals[idx - 1]
+            # b) 再按标准形式补写一遍，双保险
+            for i, v in enumerate(vals, 1):
+                payload[f'answerEditor{q["id"]}{i}'] = v
+            # c) 老版单字段 answer{qid}：多空按行拼接
+            if f'answer{q["id"]}' in fields:
+                payload[f'answer{q["id"]}'] = "\n".join(vals) if n > 1 else vals[0]
+        else:
+            payload[f'answer{q["id"]}'] = q["answerField"].get(f'answer{q["id"]}', "")
+
+    # 3) 提交前终检：不看中间判断，只核对最终 payload 里每道题是否真有非空答案
+    holes = []
+    for q in qs:
+        if q.get("complex"):
+            continue  # 复杂题前面已经拦过
+        qid = q["id"]
+        if q.get("group"):
+            keys = [f'answer{qid}{sub["id"]}' for sub in q["subs"]]
+        elif q["type"] == "completion":
+            n = q.get("blanks") or 1
+            keys = [f'answerEditor{qid}{i}' for i in range(1, n + 1)]
+            keys += [name for _, name in (q.get("blank_fields") or [])]
+            if f'answer{qid}' in fields:
+                keys.append(f'answer{qid}')
+        else:
+            keys = [f'answer{qid}']
+        present = [k for k in keys if k in payload]
+        if not present:
+            holes.append((qid, "没有匹配到任何作答字段"))
+        elif not any(str(payload[k]).strip() for k in present):
+            holes.append((qid, "作答字段全部为空"))
+
+    if holes:
+        print("=" * 60)
+        print(f"  提交前终检未通过：{len(holes)} 题没有有效答案，按规则【不提交】本次作业：")
+        for qid, why in holes:
+            print(f"    题目 {qid} -> {why}")
+        if not FORCE_SUBMIT:
+            print("  这份作业将被跳过。确需强制提交请加 --force")
+            return None
+        print("  已指定 --force，仍继续提交")
 
     try:
         sess.get(host + "/mooc-ans/work/validate",
@@ -627,6 +826,8 @@ def resolve_enc(sess, course, uid, host=HOST, explicit=None):
 
 def main():
     args = parse_args()
+    global FORCE_SUBMIT
+    FORCE_SUBMIT = args.force
     configure_console_logger("INFO")
     tiku = Tiku()
     tiku.config_set({})
@@ -721,11 +922,22 @@ def main():
             return
         if args.limit:
             todo = todo[:args.limit]
+        submitted = skipped = 0
         for idx, it in enumerate(todo, 1):
             print("=" * 70)
             print(f"[{idx}/{len(todo)}] {it['title']}")
             r = sess.get(it["url"], allow_redirects=True)
-            submit_homework(sess, cx, tiku, r.text, it["url"], args.submit, host_of(it["url"]))
+            res = submit_homework(sess, cx, tiku, r.text, it["url"], args.submit,
+                                  host_of(it["url"]))
+            if args.submit:
+                if res is None:
+                    skipped += 1
+                    print("  → 这份跳过，继续下一份")
+                else:
+                    submitted += 1
+        if args.submit:
+            print("=" * 70)
+            print(f"批量结束：已提交 {submitted} 份，跳过 {skipped} 份")
         return
 
     links = load_links(args.file)
