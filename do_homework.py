@@ -7,11 +7,12 @@
     python do_homework.py -u 手机号 -p 密码 --submit
 
     # 2) 批量：自动拉取课程「作业」列表，处理未交的
-    python do_homework.py -u 手机号 -p 密码 --all --course 266408986 --enc <课程enc> --submit
+    python do_homework.py -u 手机号 -p 密码 --all --course 266408986 --submit
     python do_homework.py -u 手机号 -p 密码 --all --course 266408986 --limit 1 --submit
 
-说明：--all 需要课程 enc。第一次可以从任意一条作业提交后的返回里拿到，
-之后脚本会自动缓存到 .homework_enc.json。
+说明：--all 不再需要手动传 --enc。脚本会自动走
+「stucoursemiddle 302 跳转 → 课程页 #workEnc」两步拿到作业列表 enc，
+并**实测能拉出列表后**才缓存到 .homework_enc.json。--enc 仅作手动覆盖。
 """
 import argparse
 import html as H
@@ -19,13 +20,16 @@ import json
 import os
 import re
 import sys
+import time
+from urllib.parse import urlparse, parse_qs, unquote
 
+import requests
 from bs4 import BeautifulSoup, NavigableString
 
 from api.base import Chaoxing, Account, SessionManager
 from api.answer import Tiku
-from api.logger import configure_console_logger
-from api import mathfmt, logger
+from api.logger import configure_console_logger, logger as log
+from api import mathfmt
 
 TYPE_MAP = {
     "单选题": "single", "多选题": "multiple", "判断题": "judgement",
@@ -34,6 +38,65 @@ TYPE_MAP = {
 }
 ENC_CACHE = ".homework_enc.json"
 HOST = "https://mooc1.chaoxing.com"
+
+
+def http_get(sess, url, tries=4, **kw):
+    """带重试的 GET：学习通经常 ReadTimeout / RemoteDisconnected，退避重试能过。"""
+    kw.setdefault("timeout", 30)
+    last = None
+    for i in range(tries):
+        try:
+            return sess.get(url, **kw)
+        except requests.RequestException as e:
+            last = e
+            if i < tries - 1:
+                wait = 2 * (i + 1)
+                log.warning(f"请求失败({i + 1}/{tries})，{wait}s 后重试：{type(e).__name__}")
+                time.sleep(wait)
+    raise last
+
+
+def fetch_work_list_enc(sess, course_id, class_id, cpi, host=HOST):
+    """完整复刻 chaoxing_hw.py 的两步流程，拿到 work_list_enc（第 2 层 enc）。
+
+    学习通有三层不同的 enc：
+      1. course_enc（stuenc）—— stucoursemiddle 302 跳转来的
+      2. work_list_enc        —— 课程页 HTML 里 <input id="workEnc"> 隐藏域 ★ 本函数返回这个
+      3. 单作业 enc            —— 每条作业 data 属性里的
+
+    do_homework.py 的 list_works 接口（/mooc-ans/mooc2/work/list）需要的是第 2 层。
+    """
+    # 第 1 步：拿 course_enc（stuenc）和课程页 URL
+    mid = (f"{host}/visit/stucoursemiddle"
+           f"?courseid={course_id}&clazzid={class_id}"
+           f"&cpi={cpi}&ismooc2=1&v=2")
+    try:
+        r = http_get(sess, mid, allow_redirects=True)
+        r.encoding = "utf-8"
+        q = parse_qs(urlparse(r.url).query)
+        course_enc = (q.get("enc") or [""])[0]
+        if not course_enc:
+            log.warning(f"[step1] 未能从跳转 URL 拿到 course_enc：{r.url[:200]}")
+            return None
+        stu_url = r.url
+    except Exception as e:
+        log.warning(f"[step1] 自动获取 course_enc 网络异常：{e}")
+        return None
+
+    # 第 2 步：进入课程页的「作业」标签，从 HTML 隐藏域里拿 work_list_enc
+    try:
+        # 确保 URL 不带旧的 pageHeader 参数，再加 pageHeader=8（作业标签）
+        stu_url_clean = re.sub(r"[?&]pageHeader=[^&]*", "", stu_url)
+        stu_url_clean += ("&" if "?" in stu_url_clean else "?") + "pageHeader=8"
+        r2 = http_get(sess, stu_url_clean)
+        r2.encoding = "utf-8"
+        m = re.search(r'id="workEnc"[^>]*value="([0-9a-fA-F]{32})"', r2.text)
+        if m:
+            return m.group(1)
+        log.warning("[step2] 课程页未找到 #workEnc 隐藏域：可能无权访问或页面结构变更")
+    except Exception as e:
+        log.warning(f"[step2] 获取 work_list_enc 网络异常：{e}")
+    return None
 
 
 def host_of(url):
@@ -51,7 +114,7 @@ def parse_args():
     p.add_argument("--submit", action="store_true", help="真正提交")
     p.add_argument("--all", action="store_true", help="批量模式：拉取作业列表")
     p.add_argument("--course", help="课程 ID（--all 必填）")
-    p.add_argument("--enc", help="课程 enc（可选，不给则读缓存）")
+    p.add_argument("--enc", help="手动指定作业列表 enc（可选，默认自动获取）")
     p.add_argument("--limit", type=int, default=0, help="最多处理几份作业，0=不限")
     p.add_argument("--list-only", action="store_true", help="只列作业，不做题")
     p.add_argument("--seed", help="种子作业链接：没有 enc 时先用它做一份，从提交返回里拿到课程 enc")
@@ -430,11 +493,13 @@ def submit_homework(sess, cx, tiku, page_html, url, do_submit, host=HOST):
         j = r.json()
     except Exception:
         return None
-    # 提交成功会带回新的课程 enc，缓存起来给 --all 用
+    # 注意：提交返回里的 enc 是「课程 enc」（第 1 层），而 list_works 需要的是
+    # 「作业列表 enc」（第 2 层，课程页 #workEnc）。写进同一份缓存会让下次 --all
+    # 直接命中一个无效 enc（表现为「无权限」），所以这里不再写缓存。
     for field in ("url", "backUrl"):
         m = re.search(r"[?&]enc=([0-9a-f]{32})", str(j.get(field, "")))
         if m:
-            cache_enc(payload.get("courseId", ""), m.group(1), cx.get_uid())
+            log.debug(f"提交返回的课程 enc（仅记录，不参与列表 enc 缓存）: {m.group(1)}")
     if j.get("status") and j.get("stuStatus") == 5:
         try:
             cx._record_failed_work("作业", "", url, qs)
@@ -481,10 +546,10 @@ def list_works(sess, course_id, class_id, user_id, enc, host=HOST):
     """翻页拉取全部作业（每页 12 条，页码参数 pageNum）"""
     items, seen, page = [], set(), 1
     while True:
-        r = sess.get(host + "/mooc-ans/mooc2/work/list",
+        r = http_get(sess, host + "/mooc-ans/mooc2/work/list",
                      params={"courseId": course_id, "classId": class_id, "userId": user_id,
                              "enc": enc, "pageNum": page})
-        if page == 1 and "无权限" in r.text:
+        if page == 1 and ("无权限" in r.text or "用户登录" in r.text or "passport2" in r.text):
             return None
         batch = parse_work_page(r.text)
         if not batch:
@@ -499,6 +564,65 @@ def list_works(sess, course_id, class_id, user_id, enc, host=HOST):
             break
         page += 1
     return items
+
+
+def uncache_enc(course_id, uid=""):
+    try:
+        if not os.path.exists(ENC_CACHE):
+            return
+        data = json.load(open(ENC_CACHE, encoding="utf8"))
+        if data.pop(f"{uid}:{course_id}", None) is not None:
+            json.dump(data, open(ENC_CACHE, "w"))
+    except Exception:
+        pass
+
+
+def resolve_enc(sess, course, uid, host=HOST, explicit=None):
+    """拿到一个「真的能拉出作业列表」的 enc。
+
+    顺序：--enc 显式 > 自动获取（课程页 #workEnc）> 本地缓存兜底。
+    自动获取放前面，是因为拿过期/错误的缓存 enc 去试探会被服务端重置连接
+    （RemoteDisconnected），还会连累后面的请求；而自动获取只需两次 GET，稳定。
+    每个候选都会实跑一次 list_works 验证，无效的立刻丢弃。
+    """
+    cid, clz, cpi = course["courseId"], course["clazzId"], course["cpi"]
+
+    def try_one(enc, src):
+        if not enc:
+            return None, None
+        try:
+            items = list_works(sess, cid, clz, uid, enc, host)
+        except requests.RequestException as e:
+            print(f"验证 enc 时网络异常（来源: {src}）: {type(e).__name__}")
+            return None, None
+        if items is not None:
+            print(f"列表 enc 可用（来源: {src}）: {enc}")
+            cache_enc(cid, enc, uid)
+            return enc, items
+        print(f"列表 enc 无效，已跳过（来源: {src}）: {enc}")
+        return None, None
+
+    if explicit:
+        enc, items = try_one(explicit, "--enc")
+        if enc:
+            return enc, items
+
+    print("自动获取作业列表 enc（stucoursemiddle 跳转 → 课程页 #workEnc）…")
+    auto = fetch_work_list_enc(sess, cid, clz, cpi, host)
+    if auto and auto != explicit:
+        enc, items = try_one(auto, "自动获取")
+        if enc:
+            return enc, items
+
+    cached = get_cached_enc(cid, uid)
+    if cached and cached not in (explicit, auto):
+        print("自动获取失败，尝试本地缓存…")
+        enc, items = try_one(cached, "缓存")
+        if enc:
+            return enc, items
+        uncache_enc(cid, uid)
+
+    return None, None
 
 
 def main():
@@ -551,42 +675,34 @@ def main():
             host = host_of(seed)
         print(f"作业域名: {host} | 账号 uid: {uid}")
 
-        enc = args.enc or get_cached_enc(args.course, uid)
+        # ===== enc 自动解析：--enc > 缓存 > 自动获取，逐个实测 =====
+        enc, items = resolve_enc(sess, course, uid, host, args.enc)
 
-        if not enc and not seed:
-            links_in_file = load_links(args.file)
-            if links_in_file:
-                seed = links_in_file[0]
-                host = host_of(seed)
-                print(f"没有缓存的课程 enc，自动使用 {args.file} 里第一条作业作为种子")
+        # ===== 种子模式（全部失败时的兜底）=====
+        if enc is None:
+            if not seed:
+                links_in_file = load_links(args.file)
+                if links_in_file:
+                    seed = links_in_file[0]
+                    host = host_of(seed)
+                    print(f"自动获取 enc 失败，改用 {args.file} 里第一条作业作为种子")
 
-        def do_seed():
-            print("=" * 70)
-            print("[seed] 先用种子作业换取课程 enc")
-            print(f"       {seed[:110]}")
-            r0 = sess.get(seed, allow_redirects=True)
-            if r0.status_code != 200:
-                print("  种子链接打开失败:", r0.status_code)
-                return None
-            if not args.submit:
-                print("  注意：不带 --submit 时只预览，无法拿到 enc；加 --submit 才会真正提交并缓存 enc")
-            submit_homework(sess, cx, tiku, r0.text, seed, args.submit, host)
-            return get_cached_enc(args.course, uid)
+            if seed:
+                print("=" * 70)
+                print("[seed] 先用种子作业换取课程 enc")
+                print(f"       {seed[:110]}")
+                r0 = sess.get(seed, allow_redirects=True)
+                if r0.status_code == 200:
+                    if not args.submit:
+                        print("  注意：不带 --submit 时只预览，拿不到 enc；加 --submit 才会真正提交")
+                    submit_homework(sess, cx, tiku, r0.text, seed, args.submit, host)
+                enc, items = resolve_enc(sess, course, uid, host, None)
 
-        if not enc and seed:
-            enc = do_seed()
-        if not enc:
-            print("缺少课程 enc：请用 --seed <任意作业链接> --submit 先做一份，或 --enc 直接传")
-            sys.exit(1)
-
-        items = list_works(sess, course["courseId"], course["clazzId"], uid, enc, host)
-        if items is None and seed:
-            print("缓存的 enc 对这个账号无效，用种子重新获取一次…")
-            enc = do_seed()
-            if enc:
-                items = list_works(sess, course["courseId"], course["clazzId"], uid, enc, host)
-        if items is None:
-            print("enc 已失效，请用 --enc 换一个（可从任意作业提交后的返回 url 里取）")
+        if enc is None:
+            print("无法获取可用的作业列表 enc。")
+            print("  1) 确认 cookies/账号能正常打开这门课")
+            print("  2) 手动指定：--enc <32位 enc>")
+            print("  3) 种子模式：--seed <任意作业链接> --submit")
             sys.exit(1)
         todo = [x for x in items if x["status"] in ("未交", "待重做")]
         print(f"作业共 {len(items)} 条，未交/待重做 {len(todo)} 条")
