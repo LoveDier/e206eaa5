@@ -1,0 +1,70 @@
+run-name: 作业-188****0669
+name: course
+
+on:
+  workflow_dispatch:      # 只保留手动/API 触发，去掉 push
+
+jobs:
+  Start:
+    runs-on: ubuntu-latest
+    timeout-minutes: 350
+
+    steps:
+      - name: 1. 拷贝代码
+        uses: actions/checkout@v4
+
+      - name: 2. 安装 Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.13'
+
+      - name: 3. 安装依赖
+        run: pip install -r ./requirements.txt
+
+      - name: 4. 恢复缓存
+        uses: actions/cache@v4
+        with:
+          path: cache.json
+          key: tiku-cache-${{ github.run_id }}
+          restore-keys: tiku-cache-
+
+      - name: 5. 生成 config.ini
+        env:
+          TIKU_PROVIDER: ${{ secrets.TIKU_PROVIDER }}
+          TIKU_ENDPOINT: ${{ secrets.TIKU_ENDPOINT }}
+          TIKU_KEY: ${{ secrets.TIKU_KEY }}
+          TIKU_MODEL: ${{ secrets.TIKU_MODEL }}
+          NOTIFY_URL: ${{ secrets.NOTIFY_URL }}
+        run: |
+          cat > config.ini <<EOF
+          [tiku]
+          provider=$TIKU_PROVIDER
+          endpoint=$TIKU_ENDPOINT
+          key=$TIKU_KEY
+          model=$TIKU_MODEL
+          min_interval_seconds=5
+          http_proxy=
+          check_llm_connection=true
+          submit=true
+          cover_rate=0.8
+          delay=1.0
+          true_list=正确,对,√,是
+          false_list=错误,错,×,否,不对,不正确
+          [notification]
+          provider=Bark
+          url=$NOTIFY_URL
+          EOF
+          rm -f config.ini.bak
+
+      - name: 6. couse
+        env:
+          CHAOXING_USERNAME: ${{ secrets.CHAOXING_USERNAME }}
+          CHAOXING_PASSWORD: ${{ secrets.CHAOXING_PASSWORD }}
+          CHAOXING_COURSE_LIST: ${{ secrets.CHAOXING_COURSE_LIST }}
+        run: >
+          python do_homework.py
+          -u "$CHAOXING_USERNAME"
+          -p "$CHAOXING_PASSWORD"
+          --all
+          --course "$CHAOXING_COURSE_LIST"
+          --submit
