@@ -1,5 +1,5 @@
 run-name: 做作业-198****8013
-name: course
+name: work
 
 on:
   workflow_dispatch:      # 只保留手动/API 触发，去掉 push
