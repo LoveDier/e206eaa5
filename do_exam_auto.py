@@ -216,6 +216,97 @@ class ExamRunner:
         return ""
 
 
+_TIME_MARKS = {
+    "submit_limit": r'id="submitLimitTime"[^>]*value="(\d+(?:\.\d+)?)"',
+    "limit_time": r'id="limitTime"[^>]*value="(\d+(?:\.\d+)?)"',
+    "receive": r'id="receiveTime"[^>]*value="(\d{10,})"',
+    "rentry": r'id="rentryExamTime"[^>]*value="(\d{10,})"',
+    "upload": r'id="uploadTimeStamp"[^>]*value="(\d{10,})"',
+}
+
+
+def parse_time_marks(html):
+    """从试卷页抓交卷时间锁相关标记。
+
+    这些是 id 而不是 name，parse_paper 的 fields 收不到，必须单独正则抓：
+      submitLimitTime  交卷前至少要考多少分钟（通常是 10）
+      limitTime        本场考试总时长（分钟，常见 60）
+      receiveTime      服务器发卷时刻（毫秒时间戳）≈ 开考时间
+      uploadTimeStamp  页面渲染时的服务器当前时间（毫秒），用来对齐服务器时钟
+    """
+    marks = {"submit_limit": 10.0, "limit_time": 0.0, "receive_ms": 0, "upload_ms": 0}
+    for key, pat in _TIME_MARKS.items():
+        m = re.search(pat, html or "")
+        if not m:
+            continue
+        try:
+            if key == "submit_limit":
+                marks["submit_limit"] = float(m.group(1))
+            elif key == "limit_time":
+                marks["limit_time"] = float(m.group(1))
+            elif key in ("receive", "rentry"):
+                marks["receive_ms"] = marks["receive_ms"] or int(m.group(1))
+            elif key == "upload":
+                marks["upload_ms"] = int(m.group(1))
+        except Exception:
+            continue
+    return marks
+
+
+def plan_submit_wait(msg, marks, page_at, pad=(90, 240)):
+    """算出「还得等多久才能交卷」，并叠加随机富余量。
+
+    返回 (need_seconds, wait_seconds, note)。need 是纯粹的时间缺口（可能 <= 0）；
+    wait 在 need 之上再加 90~240 秒随机量，让每次尝试的节奏都不一样，避免被判定为脚本轮询。
+
+    时间基准优先用服务器时钟：receiveTime(开考) 与 uploadTimeStamp(页面渲染时的服务器现在)。
+    """
+    import random as _random
+
+    limit_min = float(marks.get("submit_limit") or 10)
+    m = re.search(r"(\d+(?:\.\d+)?)\s*分钟", str(msg or ""))
+    if m:  # 以服务器这次返回的说法为准
+        try:
+            limit_min = float(m.group(1))
+        except Exception:
+            pass
+
+    elapsed = None
+    if marks.get("receive_ms") and marks.get("upload_ms") and page_at:
+        server_now_ms = marks["upload_ms"] + (time.time() - page_at) * 1000.0
+        elapsed = max((server_now_ms - marks["receive_ms"]) / 1000.0, 0.0)
+    elif page_at:
+        elapsed = max(time.time() - page_at, 0.0)  # 兜底：只算本次进卷以来（偏小=更保守）
+
+    need = limit_min * 60.0 - (elapsed or 0.0)
+    extra = _random.randint(*pad)
+    if need > 0:
+        wait = need + extra                      # 缺口 + 1.5~4 分钟随机富余
+    else:
+        wait = float(_random.randint(30, 90))    # 已经够时长了：小等一下再交，别贴脸连发
+
+    total_min = float(marks.get("limit_time") or 0)
+    rushed = False
+    if total_min > 0 and elapsed is not None:
+        left = total_min * 60.0 - elapsed
+        if left < 90:                            # 快到本场截止时间了，直接交，不能再等
+            wait = 0.0
+            rushed = True
+        else:
+            wait = min(wait, left - 60.0)        # 留 60 秒余量
+
+    parts = [f"服务器要求开考满 {limit_min:.0f} 分钟才能交卷"]
+    if elapsed is not None:
+        parts.append(f"已考 {elapsed / 60:.1f} 分钟")
+        parts.append(f"还差 {max(need, 0) / 60:.1f} 分钟")
+    if rushed:
+        parts.append("本场剩余时间已不足 90 秒，立即提交")
+    else:
+        parts.append(f"随机富余 {max(wait - max(need, 0.0), 0.0) / 60:.1f} 分钟")
+        parts.append(f"合计等 {wait / 60:.1f} 分钟后提交")
+    return need, wait, "；".join(parts)
+
+
 def _click_any(dr, selectors, pause=1.0) -> bool:
     """按顺序尝试点击，点到第一个可见元素就返回 True（页面版式在不同状态/固件下不一样）"""
     for sel in selectors:
@@ -347,6 +438,8 @@ def run_exam(a, exam_id, url0=None, work=None) -> dict:
     r = runner.sess.get(url, timeout=40)
     r.encoding = "utf-8"
     html = r.text
+    page_at = time.time()
+    marks = parse_time_marks(html)
 
     log = []
     cur_url = url
@@ -446,7 +539,15 @@ def run_exam(a, exam_id, url0=None, work=None) -> dict:
                   f"?keyboardDisplayRequiresUserAction=1&classId={fields.get('classId')}"
                   f"&courseId={fields.get('courseId')}&testPaperId={fields.get('testPaperId')}"
                   f"&testUserRelationId={fields.get('testUserRelationId')}")
-    for attempt in range(1, 26):
+    # 交卷门禁：先用服务器时间戳算准「还差多久」，一次性等够（外加随机富余）再提交。
+    # 不按固定 60s 轮询——固定节奏的连续请求最容易被判成脚本。
+    need, wait, note = plan_submit_wait("", marks, page_at)
+    if need > 0:
+        print(f"\n[交卷门禁] {note}")
+        print("      先等够再提交，不空转请求 ...")
+        time.sleep(wait)
+
+    for attempt in range(1, 4):
         try:
             rr = runner.sess.post(submit_url, data=fields, timeout=40,
                                   headers={"Referer": cur_url, "X-Requested-With": "XMLHttpRequest"})
@@ -458,9 +559,11 @@ def run_exam(a, exam_id, url0=None, work=None) -> dict:
             time.sleep(30)
             continue
         print(f"\n[交卷 第{attempt}次] {body}")
-        if "限时提交" in body or "10分钟内" in body or "不允许提交" in body:
-            print("      服务器要求开考满 10 分钟才能交卷，等 60s 再试 ...")
-            time.sleep(60)
+        if "限时提交" in body or "分钟内" in body or "不允许提交" in body:
+            need2, wait2, note2 = plan_submit_wait(body, marks, page_at)
+            print(f"      还没到点：{note2}")
+            print(f"      再等 {wait2 / 60:.1f} 分钟后重试（第 {attempt}/3 次）...")
+            time.sleep(wait2)
             fields["tempSave"] = "false"
             continue
         if "成功" in body or "success" in body.lower():
