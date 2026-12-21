@@ -5,6 +5,14 @@ do_exam_auto.py —— 考试自动作答（CLI）
       -> requests 逐题作答（AI/题库）-> 交卷
 无法识别的题型/答不出的题：记账并跳过，继续下一题。
 
+分级处理规则（--all 串行刷全课时）：
+  · 进卷时碰到程序判断不了的情况（人脸识别/活体检测、要求手机 APP、停在须知页、
+    页面根本没有题目……）-> 整场跳过，不交空卷，直接去做下一场
+  · 某道题题型不认识或题库给不出答案 -> 跳过该题继续答后面的，但**本场不交卷**，
+    已答的题都已逐题暂存，直接转下一场（下次回来可以接着答）
+  · 全部题目都识别得出来且都有答案 -> 正常交卷，然后进下一场
+  想让「有漏题也照交」加 --submit-partial。
+
 用法：
     python do_exam_auto.py -u 账号 -p 密码 -c 265939074 -e 11243610 --dry
     python do_exam_auto.py -u 账号 -p 密码 -c 265939074 -e 11243610
@@ -307,6 +315,33 @@ def plan_submit_wait(msg, marks, page_at, pad=(90, 240)):
     return need, wait, "；".join(parts)
 
 
+_BLOCKER_HINTS = (
+    ("人脸识别", "人脸识别核验"),
+    ("活体检测", "活体检测"),
+    ("拍照验证", "拍照验证"),
+    ("屏幕共享", "屏幕共享监考"),
+    ("下载考试客户端", "要求安装考试客户端"),
+    ("请使用学习通APP", "要求用手机APP作答"),
+    ("请在手机端", "要求用手机作答"),
+    ("客户端版本过低", "客户端版本过低"),
+    ("考试已结束", "考试已结束"),
+    ("您已交卷", "本场已交卷"),
+    ("已提交过", "本场已提交过"),
+)
+
+
+def detect_blocker(page_html) -> str:
+    """识别程序没法自动处理的拦路页/状态，返回中文原因；'' 表示没发现。
+
+    这类情况一律「跳过本场、去做下一场」，不要硬着头皮交一份空卷。
+    """
+    t = txt(page_html or "")
+    for kw, name in _BLOCKER_HINTS:
+        if kw in t:
+            return name
+    return ""
+
+
 def _click_any(dr, selectors, pause=1.0) -> bool:
     """按顺序尝试点击，点到第一个可见元素就返回 True（页面版式在不同状态/固件下不一样）"""
     for sel in selectors:
@@ -412,8 +447,8 @@ def _drop_driver(a):
 def run_exam(a, exam_id, url0=None, work=None) -> dict:
     """执行一场考试：进卷(过滑块) -> 逐题作答并保存 -> 交卷。
     返回 {'exam_id','total','ok','submitted','error','workdir'}；异常向外抛。"""
-    res = {"exam_id": str(exam_id), "total": 0, "ok": 0,
-           "submitted": False, "error": "", "workdir": ""}
+    res = {"exam_id": str(exam_id), "total": 0, "ok": 0, "submitted": False,
+           "skipped": "", "bad": 0, "error": "", "workdir": ""}
     work = work or os.path.join("_probe", "paper", f"exam_{exam_id}")
     os.makedirs(work, exist_ok=True)
     res["workdir"] = work
@@ -433,23 +468,39 @@ def run_exam(a, exam_id, url0=None, work=None) -> dict:
             except Exception:
                 pass
     print("[试卷]", url[:150])
-    if "reVersionTestStartNew" not in (url or ""):
-        print("[警告] 当前不是试卷页，可能还停在考试须知/验证码页，后续解析大概率失败")
     r = runner.sess.get(url, timeout=40)
     r.encoding = "utf-8"
     html = r.text
     page_at = time.time()
     marks = parse_time_marks(html)
 
+    # —— 进卷关卡：碰到程序判断不了/处理不了的页面，直接放弃本场转下一场 ——
+    blk = detect_blocker(html)
+    if blk:
+        print(f"[跳过] 本场遇到无法自动处理的情况：{blk} —— 不交卷，去做下一场")
+        open(os.path.join(work, "blocked_page.html"), "w", encoding="utf8").write(html)
+        res["skipped"] = blk
+        return res
+    if not parse_paper(html):
+        print("[跳过] 进卷后页面上没有可作答的题目（停在考试须知/验证码/异常页）—— 不做本场")
+        open(os.path.join(work, "enter_page.html"), "w", encoding="utf8").write(html)
+        res["skipped"] = "进卷异常：页面无题目"
+        return res
+    if "reVersionTestStartNew" not in (url or ""):
+        print("[警告] URL 不像标准试卷页，但已解析到题目，继续尝试")
+
     log = []
+    bad = []          # [(题号, 原因)] 无法完成的题；非空则整场不交卷
+    reached_end = False
     cur_url = url
     start = 0
     base_fields = None
     for n in range(1, a.max + 1):
         p = parse_paper(html)
         if not p:
-            print(f"[{n}] 解析不到题目（可能已到交卷页）")
+            print(f"[{n}] 解析不到题目（已到交卷页/末尾）")
             open(os.path.join(work, "last_page.html"), "w", encoding="utf8").write(html)
+            reached_end = True
             break
         base_fields = base_fields or dict(p["fields"])
         open(os.path.join(work, f"q{n}.html"), "w", encoding="utf8").write(html)
@@ -457,9 +508,14 @@ def run_exam(a, exam_id, url0=None, work=None) -> dict:
         for o in p["options"][:8]:
             print(f"      {o['show']}. {o['text'][:40]}   [data={o['data']}]")
         val, note = runner.answer_of(p)
-        print(f"      -> {note if note else '(空)'}")
         log.append({"n": n, "qid": p["qid"], "type": p["type_name"], "stem": p["stem"],
                     "answer": val, "note": note})
+        if val:
+            print(f"      -> {note}")
+        else:
+            # 题型不认识 / 题库没答案：跳过这题继续往下答，但本场最后不交卷
+            bad.append((n, f"{p['type_name'] or '未知题型'}：{note}"))
+            print(f"      -> 没答案，跳过本题（本场将不交卷）：{note}")
         json.dump(log, open(os.path.join(work, "answers.json"), "w", encoding="utf8"),
                   ensure_ascii=False, indent=1)
         if a.dry:
@@ -479,14 +535,17 @@ def run_exam(a, exam_id, url0=None, work=None) -> dict:
             js = rr.json()
         except Exception:
             print("      [保存失败]", txt(rr.text)[:150])
+            bad.append((n, "暂存失败：返回不是 JSON"))
             break
         if js.get("status") != "success":
             print("      [保存失败]", str(js)[:160])
+            bad.append((n, f"暂存被拒：{str(js)[:60]}"))
             break
         try:
             last_update, remain, new_enc = str(js["data"]).split("|")
         except Exception:
             print("      [data 异常]", js.get("data"))
+            bad.append((n, "暂存返回 data 格式异常"))
             break
         # 2) 翻到下一题
         start += 1
@@ -502,13 +561,23 @@ def run_exam(a, exam_id, url0=None, work=None) -> dict:
         rr2.encoding = "utf-8"
         html = rr2.text
         open(os.path.join(work, f"next_{n}.html"), "w", encoding="utf8").write(html)
+        blk2 = detect_blocker(html) if len(html) < 6000 else ""
+        if blk2:
+            print(f"      [中途被拦] {blk2} —— 停止本场，不交卷")
+            bad.append((n, f"中途被拦：{blk2}"))
+            break
         if "reVersionSubmitTestNew" not in html and len(html) < 3000:
             if "submitTest" in html or "_HOST_" in html or "交卷" in html:
                 print("      [本题已是最后一题，准备交卷]")
+                reached_end = True
             else:
                 print("      [翻页异常]", txt(html)[:120])
+                bad.append((n, "翻页异常，没拿到下一题"))
             break
         time.sleep(0.8)
+    else:
+        # 循环正常跑满 --max 还没结束
+        print(f"[到达 --max={a.max}] 题目可能没做完")
 
     res["total"] = len(log)
     res["ok"] = sum(1 for x in log if x["answer"])
@@ -518,7 +587,21 @@ def run_exam(a, exam_id, url0=None, work=None) -> dict:
               f"{x['stem'][:34]:<36} {x['answer'][:20]}")
     print(f"共 {len(log)} 题，答出 {res['ok']} 题")
 
-    if a.dry or a.no_submit or not log or not base_fields:
+    if a.dry or a.no_submit:
+        res["bad"] = len(bad)
+        return res
+    if not reached_end and not bad:
+        bad.append((0, f"没翻到最后一题（只处理了 {len(log)} 题，可能受 --max 限制）"))
+    res["bad"] = len(bad)
+    # 有题目无法完成 -> 整场不提交，直接去做下一场（已答的都已逐题暂存，下次可接着答）
+    if bad and not getattr(a, "submit_partial", False):
+        print("\n=== 本场不交卷 ===")
+        for n, why in bad:
+            print(f"  第{n}题 {why}" if n else f"  {why}")
+        print("  规则：只要有一处无法完成，就不提交本场 —— 直接转下一场考试")
+        res["skipped"] = f"{len(bad)} 处未完成，按规则不交卷"
+        return res
+    if not log or not base_fields:
         return res
     # 3) 交卷
     p = parse_paper(html)
@@ -592,6 +675,8 @@ def main():
     ap.add_argument("--url", help="已有试卷页 URL（跳过浏览器进入）")
     ap.add_argument("--dry", action="store_true", help="只解析+取答案，不提交")
     ap.add_argument("--no-submit", action="store_true", help="答完不交卷")
+    ap.add_argument("--submit-partial", action="store_true",
+                    help="即使有题目没答出/题型不认识也照常交卷（默认不交，转下一场）")
     ap.add_argument("--max", type=int, default=120, help="最多作答几题")
     ap.add_argument("--provider", default="AI,TikuGo",
                     help="题库提供方，逗号分隔即按顺序降级，如 AI,TikuGo（api/answer.py 里的类名）")
@@ -632,7 +717,10 @@ def main():
             return
         if not a.exam:
             raise SystemExit("需要 -e examId，或加 --auto 自动挑一场待做考试")
-        run_exam(a, a.exam, url0=a.url)
+        r = run_exam(a, a.exam, url0=a.url)
+        state = ("已交卷" if r.get("submitted")
+                 else ("跳过：" + r["skipped"] if r.get("skipped") else "未交卷"))
+        print(f"\n[结果] examId={r['exam_id']} 答出 {r['ok']}/{r['total']} 题  {state}")
     finally:
         _drop_driver(a)
 
@@ -656,8 +744,8 @@ def _run_all(a, todo, course_title):
         except Exception as e:
             print(f"[本场异常] {e!r} —— 丢弃浏览器，跳过该场继续下一场")
             _drop_driver(a)
-            r = {"exam_id": str(x.exam_id), "total": 0, "ok": 0,
-                 "submitted": False, "error": repr(e), "workdir": ""}
+            r = {"exam_id": str(x.exam_id), "total": 0, "ok": 0, "submitted": False,
+                 "skipped": "程序异常，跳过", "bad": 0, "error": repr(e), "workdir": ""}
         r["title"] = x.title
         r["cost"] = int(time.time() - t0)
         results.append(r)
@@ -667,13 +755,21 @@ def _run_all(a, todo, course_title):
             time.sleep(wait)
 
     done = sum(1 for r in results if r.get("submitted"))
+    skipped = [r for r in results if not r.get("submitted") and (r.get("skipped") or r.get("error"))]
     print(f"\n\n{'=' * 64}")
     print("== 汇总 ==")
     for r in results:
-        flag = "已交卷" if r.get("submitted") else ("异常" if r.get("error") else "未交卷")
+        if r.get("submitted"):
+            flag = "已交卷"
+        elif r.get("skipped"):
+            flag = "跳过(" + str(r["skipped"])[:20] + ")"
+        elif r.get("error"):
+            flag = "异常"
+        else:
+            flag = "未交卷"
         print(f"  {r['title'][:24]:<26} 答出 {r['ok']}/{r['total']}  {flag}  "
-              f"耗时 {r.get('cost', 0)}s  {r.get('error', '')[:60]}")
-    print(f"共 {total} 场，交卷成功 {done} 场")
+              f"耗时 {r.get('cost', 0)}s  {r.get('error', '')[:50]}")
+    print(f"共 {total} 场，交卷成功 {done} 场，跳过/未交 {len(skipped)} 场")
     json.dump(results, open("_probe/paper/all_exams_summary.json", "w", encoding="utf8"),
               ensure_ascii=False, indent=1)
 
