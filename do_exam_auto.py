@@ -409,11 +409,17 @@ def run_exam(a, exam_id, url0=None, work=None) -> dict:
                   f"?keyboardDisplayRequiresUserAction=1&classId={fields.get('classId')}"
                   f"&courseId={fields.get('courseId')}&testPaperId={fields.get('testPaperId')}"
                   f"&testUserRelationId={fields.get('testUserRelationId')}")
-    for attempt in range(1, 16):
-        rr = runner.sess.post(submit_url, data=fields, timeout=40,
-                              headers={"Referer": cur_url, "X-Requested-With": "XMLHttpRequest"})
-        rr.encoding = "utf-8"
-        body = txt(rr.text)[:300]
+    for attempt in range(1, 26):
+        try:
+            rr = runner.sess.post(submit_url, data=fields, timeout=40,
+                                  headers={"Referer": cur_url, "X-Requested-With": "XMLHttpRequest"})
+            rr.encoding = "utf-8"
+            body = txt(rr.text)[:300]
+        except Exception as e:
+            # 服务器偶发断连（RemoteDisconnected）不能算失败，答案已暂存，等一会儿继续试
+            print(f"\n[交卷 第{attempt}次] 网络异常 {type(e).__name__} —— 等 30s 重试")
+            time.sleep(30)
+            continue
         print(f"\n[交卷 第{attempt}次] {body}")
         if "限时提交" in body or "10分钟内" in body or "不允许提交" in body:
             print("      服务器要求开考满 10 分钟才能交卷，等 60s 再试 ...")
@@ -423,6 +429,8 @@ def run_exam(a, exam_id, url0=None, work=None) -> dict:
         if "成功" in body or "success" in body.lower():
             res["submitted"] = True
         break
+    else:
+        print("\n[交卷] 重试次数用尽，本场未交卷（答案已暂存，方便下次补交）")
     return res
 
 
