@@ -216,9 +216,32 @@ class ExamRunner:
         return ""
 
 
+def _click_any(dr, selectors, pause=1.0) -> bool:
+    """按顺序尝试点击，点到第一个可见元素就返回 True（页面版式在不同状态/固件下不一样）"""
+    for sel in selectors:
+        try:
+            els = dr.find_elements("css selector", sel)
+        except Exception:
+            continue
+        for el in els:
+            try:
+                if el.is_displayed():
+                    dr.execute_script("arguments[0].click();", el)
+                    time.sleep(pause)
+                    return True
+            except Exception:
+                continue
+    return False
+
+
 def enter_exam_browser(user, pwd, course_id, exam_id, dr=None) -> tuple:
     """用 selenium 过滑块验证，返回 (试卷页 URL, cookies)。
-    dr 传入已有 driver 则复用（--all 串行跑多场时省启动、少风控），不负责 quit。"""
+    dr 传入已有 driver 则复用（--all 串行跑多场时省启动、少风控），不负责 quit。
+
+    页面有两种形态，必须都能进：
+      · 首次进考：有《考试承诺书》勾选 .face_agreement -> 开始考试 #startBtn
+      · 已开考过（上次答完没交卷，回来补交）：没有承诺书，直接是「继续考试」入口
+    """
     import exam_slider as S
     cx = Chaoxing(account=Account(user, pwd))
     assert cx.login().get("status")
@@ -232,14 +255,26 @@ def enter_exam_browser(user, pwd, course_id, exam_id, dr=None) -> tuple:
     dr.get(f"{HOST}/exam-ans/exam/test/examcode/examnotes?courseId={course_id}"
            f"&classId={c['clazzId']}&examId={exam_id}&cpi={c['cpi']}")
     time.sleep(2.5)
-    dr.execute_script("arguments[0].click();", dr.find_element("css selector", ".face_agreement"))
-    time.sleep(0.6)
-    dr.execute_script("arguments[0].click();", dr.find_element("id", "startBtn"))
-    time.sleep(2.5)
-    cf = dr.find_elements("css selector", "#confirmEnterWin .confirm")
-    if cf and cf[0].is_displayed():
-        dr.execute_script("arguments[0].click();", cf[0])
-    time.sleep(3)
+
+    if "reVersionTestStartNew" in (dr.current_url or ""):
+        print("[进卷] 已直接落在试卷页")
+    else:
+        # 承诺书勾选：已开考的场次没有这个元素，点不到就跳过
+        if _click_any(dr, [".face_agreement", "#face_agree", ".agreement-check"], 0.6):
+            print("[进卷] 已勾选考试承诺书")
+        # 开始/继续考试按钮
+        if _click_any(dr, ["#startBtn", "#startExamBtn", ".startBtn", ".cx_study_btn",
+                           "a[href*='reVersionTestStartNew']"], 2.5):
+            print("[进卷] 已点击开始/继续考试")
+        else:
+            print("[进卷] 没找到开始按钮，尝试直接读当前页 URL")
+        # 「上次作答未交卷，是否继续」之类的确认弹窗
+        if _click_any(dr, ["#confirmEnterWin .confirm", ".confirmEnterWin .confirm",
+                           ".maskDiv .confirm", "#popup .confirm"], 3.0):
+            print("[进卷] 已确认继续上次作答")
+        else:
+            time.sleep(2)
+
     if S.wait_captcha(dr, 10):
         print("[验证码] 开始滑块求解 ...")
         ok = S.solve_slider(dr)
@@ -307,6 +342,8 @@ def run_exam(a, exam_id, url0=None, work=None) -> dict:
             except Exception:
                 pass
     print("[试卷]", url[:150])
+    if "reVersionTestStartNew" not in (url or ""):
+        print("[警告] 当前不是试卷页，可能还停在考试须知/验证码页，后续解析大概率失败")
     r = runner.sess.get(url, timeout=40)
     r.encoding = "utf-8"
     html = r.text
