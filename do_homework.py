@@ -15,8 +15,14 @@
 并**实测能拉出列表后**才缓存到 .homework_enc.json。--enc 仅作手动覆盖。
 
 提交门禁：带 --submit 时，**所有题目都作答成功才提交**。只要有一题没答上
-（题库未命中 / 答案为空 / 含附件或上传组件的复杂题被跳过 / 复合题有小问为空），
-整份作业都不提交，并列出具体是哪几题、为什么。确需强制提交加 --force。
+（题库未命中 / 答案为空 / 含附件或上传组件的复杂题被跳过 / 未识别题型被跳过 /
+复合题有小问为空），整份作业都不提交，并列出具体是哪几题、为什么。
+跳过即「这份不交」，脚本会自动去做下一份。确需强制提交加 --force。
+
+填空题：按页面上真实存在的作答控件逐个填。
+  · 2 个空 ↔ 2 个 input：分别写进各自的输入框；
+  · N 个空 ↔ N 个 input：按空号（或 DOM 顺序）一一对应；
+  · N 个空 ↔ 只有 1 个 input：所有答案用英文分号 `;` 连接后写进这一个框。
 """
 import argparse
 import html as H
@@ -39,7 +45,11 @@ TYPE_MAP = {
     "单选题": "single", "多选题": "multiple", "判断题": "judgement",
     "填空题": "completion", "简答题": "shortanswer", "计算题": "shortanswer",
     "论述题": "shortanswer", "名词解释": "shortanswer", "其他": "shortanswer",
+    # 常见别名，统一按简答（自由文本）处理
+    "其他题": "shortanswer", "问答题": "shortanswer", "简述题": "shortanswer",
+    "分析题": "shortanswer", "翻译题": "shortanswer", "写作题": "shortanswer",
 }
+GROUP_TYPENAMES = ("听力题", "阅读题", "视频题", "阅读理解", "完形填空", "完型填空")
 ENC_CACHE = ".homework_enc.json"
 FORCE_SUBMIT = False   # --force：有未作答题时仍提交（默认 False = 全答上才提交）
 HOST = "https://mooc1.chaoxing.com"
@@ -419,6 +429,107 @@ def discover_blank_fields(div, qid):
     return pairs
 
 
+_CTRL_PREFIXES = ("answerEditor", "answer", "blank", "tiankong", "kong")
+
+
+def discover_blank_controls(div, qid):
+    """按 DOM 顺序找出这道填空题**真实存在**的作答控件（input / textarea）。
+
+    返回 [{"name": 字段名, "index": 空号或 None, "tag": "input"/"textarea"}]：
+      · 名字带空号（answerEditor12341 / answer1234_1 / blank1234_2 …）→ index = 空号
+      · 只有 answer1234 这种不带空号的 → index = None，表示「所有空共用一个输入框」
+
+    这一步是「两个空写进两个框」的关键：只依据页面里真正有的控件，不猜。
+    """
+    qid = str(qid)
+    out, seen = [], set()
+    for el in div.find_all(["input", "textarea"]):
+        name = (el.get("name") or el.get("id") or "").strip()
+        if not name or name in seen:
+            continue
+        if name.startswith(("answertype", "tiankongsize")):
+            continue
+        rest = None
+        for pre in _CTRL_PREFIXES:
+            if name.startswith(pre):
+                rest = name[len(pre):]
+                break
+        if rest is None or not rest.startswith(qid):
+            continue
+        tail = rest[len(qid):]
+        idx = None
+        if tail:
+            m = re.fullmatch(r"[_\-]?(\d+)", tail)
+            if not m:
+                continue          # qid 后面还跟着别的字符，说明不是本题的作答字段
+            idx = int(m.group(1))
+        seen.add(name)
+        out.append({"name": name, "index": idx, "tag": el.name})
+    return out
+
+
+def join_parts(parts):
+    """多空答案合成一个字段时的连接规则：英文分号，丢弃空段。"""
+    return ";".join(p.strip() for p in parts if str(p or "").strip())
+
+
+def dirty_or_blank(v, limit=30):
+    """预览显示用：空值显示 [空]，公式 SVG 之类的 HTML 只留纯文本。"""
+    txt = re.sub(r"<[^>]+>", "", str(v or "")).strip()
+    return (txt[:limit] if txt else "[空]")
+
+
+def count_blank_markers(stem):
+    """数题干里的空：____ / ＿＿＿＿，退一步数空的括号（ ）。"""
+    n = len(re.findall(r"_{3,}|＿{3,}", stem or ""))
+    if not n:
+        n = len(re.findall(r"（[ \u3000\t]*）|\([ \u3000\t]*\)", stem or ""))
+    return n
+
+
+def plan_completion_payload(qid, texts, controls, legacy_fields=()):
+    """把每个空的答案绑定到真实字段名上，返回 [(字段名, 值), ...]。
+
+    规则（按优先级）：
+      1. 识别到多个输入框 → 一个空对一个框，按空号 / DOM 顺序分别写入；
+      2. 只识别到一个输入框（无空号）→ 所有答案用 `;` 连接后写进这一个框；
+      3. 一个控件都没识别到 → 退回标准命名 answerEditor{qid}{i}（再并上 html 里的别名）。
+    """
+    n = len(texts)
+    if not controls:
+        pairs = [(f"answerEditor{qid}{i}", v) for i, v in enumerate(texts, 1)]
+        names = {name for name, _ in pairs}
+        for idx, name in legacy_fields or []:
+            if 1 <= idx <= n and name not in names:
+                pairs.append((name, texts[idx - 1]))
+                names.add(name)
+        return pairs
+
+    idxs = [c["index"] for c in controls]
+    if all(i is not None for i in idxs):
+        # 全部带空号：按空号排序；缺失的空号补一个标准命名字段
+        have = set(idxs)
+        for i in range(1, n + 1):
+            if i not in have:
+                controls.append({"name": f"answerEditor{qid}{i}", "index": i, "tag": "input"})
+        controls = sorted(controls, key=lambda c: c["index"])
+
+    if len(controls) == 1:
+        # 多问只有 1 个输入框：答案之间用 ; 连接
+        v = join_parts(texts) if n > 1 else (texts[0] if texts else "")
+        return [(controls[0]["name"], v)]
+
+    pairs = []
+    for i, c in enumerate(controls):
+        rest = texts[i:]
+        if i < len(controls) - 1:
+            pairs.append((c["name"], rest[0] if rest else ""))
+        else:
+            # 框比答案少时，剩下的答案并入最后一个框，仍用 ; 连接
+            pairs.append((c["name"], join_parts(rest) if len(rest) > 1 else (rest[0] if rest else "")))
+    return pairs
+
+
 def detect_complex_reason(div):
     """返回非空字符串 = 这题太复杂（含附件/上传组件），应跳过作答。"""
     html = str(div)
@@ -454,14 +565,31 @@ def decode_homework(html_text):
     questions = []
     for div in soup.find_all("div", class_="singleQuesId"):
         qid = div.get("data") or ""
-        qtype = TYPE_MAP.get((div.get("typeName") or "").strip())
+        # 注意：BeautifulSoup 会把属性名统一小写，typeName 实际要按 typename 读
+        typename = (div.get("typeName") or div.get("typename") or "").strip()
+        atype = type_values.get(qid, "")
         _stem_probe = question_stem_text(div)
+        group_like = atype == "19" or typename in GROUP_TYPENAMES
+
+        # ===== 题型判定：typeName > 题干里的「(填空题)」提示 > 隐藏域/题干特征推断 =====
+        qtype = TYPE_MAP.get(typename)
         if not qtype:
             for _cn, _en in TYPE_MAP.items():
                 if _cn in _stem_probe:
                     qtype = _en
                     break
-        qtype = qtype or "single"
+        if not qtype and fields.get(f"tiankongsize{qid}"):
+            qtype = "completion"                      # 有空数隐藏域 → 一定是填空
+        if not qtype and re.search(r"_{3,}|＿{3,}|（\s+）|\(\s+\)", _stem_probe):
+            qtype = "completion"                      # 题干里有空
+        if not qtype and discover_blank_controls(div, qid):
+            qtype = "completion"                      # 页面里有填空输入框
+        if not qtype and not group_like and div.select("div.stem_answer > div.answerBg"):
+            qtype = "single"                          # 有选项 → 按单选猜
+        unknown_reason = "" if (qtype or group_like) else \
+            f"未识别题型（typeName={typename or '空'}），代码不会作答"
+        qtype = qtype or "unknown"
+
         title = re.sub(r"^\s*(\d+\.?)?\s*[（(]?[单多判填简]答题[)）]?\s*", "", _stem_probe).strip()
         options = []
         for opt in div.select("div.stem_answer > div.answerBg"):
@@ -469,21 +597,22 @@ def decode_homework(html_text):
             letter = letter_el.get("data") if letter_el else ""
             body = opt.find("div", class_="answer_p")
             options.append(f"{letter}. {text_with_images(body)}")
-        atype = type_values.get(qid, "")
-        typename = (div.get("typeName") or "").strip()
         complex_reason = detect_complex_reason(div)
-        # 填空题的空数：隐藏域 tiankongsize 与「实际发现的字段数」取较大者
+        # 填空题：空数 = max(隐藏域 tiankongsize, 最大空号, 实际控件数)
         blanks = 1
         blank_fields = []
+        blank_controls = []
         if qtype == "completion":
-            blank_fields = discover_blank_fields(div, qid)   # [(空号, 字段名)]
+            blank_controls = discover_blank_controls(div, qid)      # 真实存在的 input/textarea
+            blank_fields = discover_blank_fields(div, qid)          # html 里的字段别名（兜底）
             try:
                 declared = int(fields.get(f"tiankongsize{qid}", "0") or 0)
             except (TypeError, ValueError):
                 declared = 0
-            max_idx = max([i for i, _ in blank_fields], default=0)
-            blanks = max(declared, max_idx, 1)
-        if atype == "19" or typename in ("听力题", "阅读题"):
+            max_idx = max([c["index"] for c in blank_controls if c["index"]] +
+                          [i for i, _ in blank_fields] + [0])
+            blanks = max(declared, max_idx, len(blank_controls), count_blank_markers(title), 1)
+        if group_like:
             subs = decode_sub_questions(div)
             if subs:
                 questions.append({
@@ -493,11 +622,17 @@ def decode_homework(html_text):
                     "complex": complex_reason, "complex_reason": complex_reason,
                 })
                 continue
+            # 复合题但小题没解析出来：同样按「不会作答」处理，不硬塞一个单选题答案
+            unknown_reason = f"复合题（{typename or '听力/阅读'}）小题未解析出来"
+            qtype = "unknown"
+        reasons = [r for r in (complex_reason, unknown_reason) if r]
         questions.append({"id": qid, "type": qtype, "title": title,
                           "options": "\n".join(options), "answerField": {},
                           "answertype": atype, "blanks": blanks,
                           "blank_fields": blank_fields,
-                          "complex": complex_reason, "complex_reason": complex_reason})
+                          "blank_controls": blank_controls,
+                          "unknown": bool(unknown_reason),
+                          "complex": "；".join(reasons), "complex_reason": "；".join(reasons)})
     return action, fields, questions
 
 
@@ -505,7 +640,8 @@ def to_submit_value(res, q):
     if not res:
         return ""
     if isinstance(res, list):
-        res = "".join(str(x) for x in res)
+        # 填空题的答案是「每个空一条」，用换行拼，后面好按空切开
+        res = ("\n" if q.get("type") == "completion" else "").join(str(x) for x in res)
     res = str(res).strip()
     if q["type"] in ("single", "multiple"):
         if re.fullmatch(r"[A-Ha-h]{1,8}", res):
@@ -530,7 +666,7 @@ def submit_homework(sess, cx, tiku, page_html, url, do_submit, host=HOST):
     asr = load_asr_config()
     unanswered = []  # [(题号, 标题, 原因)] 只要非空，--submit 时就不提交
     for i, q in enumerate(qs, 1):
-        # 1) 含附件/太复杂的题：直接不作答
+        # 1) 含附件/未识别题型：直接不作答，整份不交
         if q.get("complex"):
             print(f"   Q{i} 跳过（{q['complex_reason']}）：{q.get('title', '')[:40]}")
             q.setdefault("answerField", {})[f'answer{q["id"]}'] = ""
@@ -567,19 +703,21 @@ def submit_homework(sess, cx, tiku, page_html, url, do_submit, host=HOST):
             if blanks:
                 unanswered.append((i, q.get("title", ""), f"复合题有 {blanks} 个小题未作答"))
         elif q["type"] == "completion":
-            # 填空题：服务端只认 answerEditor{qid}{空号}，必须按空拆开填
+            # 填空题：答案按空切开，再逐个写进页面里真实存在的输入框
             ans = to_submit_value(tiku.query(dict(q)), q)
+            controls = q.get("blank_controls") or []
             n = q.get("blanks") or 1
-            parts = split_blank_answer(ans, n)
-            missing = 0
-            shown = []
-            for bi, part in enumerate(parts, 1):
-                txt = clean_formula(part)
-                if not txt.strip():
-                    missing += 1
-                q["answerField"][f"blank{bi}"] = mathfmt.to_html(txt) if MATH_FORMAT else txt
-                shown.append(txt or "[空]")
-            print(f"   Q{i} (填空 x{n}) -> " + " | ".join(str(s)[:28] for s in shown))
+            if len(controls) > n:
+                n = len(controls)          # 页面上的框比声明的空多，以页面为准
+                q["blanks"] = n
+            texts = [clean_formula(p) for p in split_blank_answer(ans, n)]
+            if MATH_FORMAT:
+                texts = [mathfmt.to_html(t) for t in texts]
+            pairs = plan_completion_payload(q["id"], texts, controls, q.get("blank_fields") or [])
+            q["blank_pairs"] = pairs          # 提交与终检都用这份「字段名 -> 值」
+            missing = sum(1 for t in texts if not t.strip())
+            shown = " | ".join(f"{name}={dirty_or_blank(v)}" for name, v in pairs)
+            print(f"   Q{i} (填空 x{n}, {len(pairs)} 个字段) -> {shown}")
             if missing:
                 unanswered.append((i, q.get("title", ""), f"填空题有 {missing}/{n} 个空未作答"))
         else:
@@ -624,18 +762,10 @@ def submit_homework(sess, cx, tiku, page_html, url, do_submit, host=HOST):
                                        "judgement": "3", "shortanswer": "4"}.get(q["type"], "0")
         payload[f'answertype{q["id"]}'] = tl
         if q["type"] == "completion":
-            n = q.get("blanks") or 1
-            vals = [q["answerField"].get(f"blank{i}", "") for i in range(1, n + 1)]
-            # a) 先写页面里真实发现的字段（可能是 answer{qid}1 / blank{qid}1 等变体）
-            for idx, name in (q.get("blank_fields") or []):
-                if 1 <= idx <= len(vals):
-                    payload[name] = vals[idx - 1]
-            # b) 再按标准形式补写一遍，双保险
-            for i, v in enumerate(vals, 1):
-                payload[f'answerEditor{q["id"]}{i}'] = v
-            # c) 老版单字段 answer{qid}：多空按行拼接
-            if f'answer{q["id"]}' in fields:
-                payload[f'answer{q["id"]}'] = "\n".join(vals) if n > 1 else vals[0]
+            # 只写 plan_completion_payload 算好的真实字段：
+            #   多框 → 一空一框；单框多空 → "a;b"；没识别到控件 → answerEditor{qid}{i}
+            for name, v in (q.get("blank_pairs") or []):
+                payload[name] = v
         else:
             payload[f'answer{q["id"]}'] = q["answerField"].get(f'answer{q["id"]}', "")
 
@@ -648,11 +778,10 @@ def submit_homework(sess, cx, tiku, page_html, url, do_submit, host=HOST):
         if q.get("group"):
             keys = [f'answer{qid}{sub["id"]}' for sub in q["subs"]]
         elif q["type"] == "completion":
-            n = q.get("blanks") or 1
-            keys = [f'answerEditor{qid}{i}' for i in range(1, n + 1)]
-            keys += [name for _, name in (q.get("blank_fields") or [])]
-            if f'answer{qid}' in fields:
-                keys.append(f'answer{qid}')
+            # 终检只看「实际写进 payload 的那几个字段」
+            keys = [name for name, _ in (q.get("blank_pairs") or [])]
+            if not keys:
+                keys = [f'answerEditor{qid}{i}' for i in range(1, (q.get("blanks") or 1) + 1)]
         else:
             keys = [f'answer{qid}']
         present = [k for k in keys if k in payload]

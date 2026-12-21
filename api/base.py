@@ -53,7 +53,13 @@ class SessionManager:
             self._session = requests.Session()
             self._session.mount("https://", HTTPAdapter(max_retries=10))
             self._session.mount("http://", HTTPAdapter(max_retries=10))
-            self._session.request = functools.partial(self._session.request, timeout=5)
+            # [本地补丁] 走代理时把全局超时放宽（proxy.ini 的 timeout，默认代理下 20 秒）
+            try:
+                import proxy_config as _proxy_config
+                _request_timeout = _proxy_config.TIMEOUT
+            except Exception:  # noqa: BLE001
+                _request_timeout = 5
+            self._session.request = functools.partial(self._session.request, timeout=_request_timeout)
             # For debug purposes
             # self._session.verify=False
             self._session.headers.clear()

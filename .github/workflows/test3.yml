@@ -1,0 +1,187 @@
+# 超星考试自动化（与 test.yml 刷课 / test2.yml 做作业 同一套规范）
+#
+# 触发：仓库 → Actions → 左侧 "exam" → Run workflow
+#   mode=dry  ：只解析第一场、取答案，不提交不交卷（首次先跑这个）
+#   mode=one  ：只做第一场（--auto 挑第一场待做）并自动交卷
+#   mode=all  ：该课程全部「待做」考试，一场交完再下一场，严格串行不并发
+#
+# 考试有硬性门禁：开考满 10 分钟才允许交卷，所以 mode=all 每场至少 ~10 分钟，
+# 10 场约需 110 分钟以上（本 workflow timeout 设为 180 分钟）
+#
+# 复用已有的 secrets（不需要新建）：
+#   CHAOXING_USERNAME / CHAOXING_PASSWORD
+#   CHAOXING_COURSE_LIST（名字叫 list，实际存的就是单个课程ID，如 265939074）
+#   TIKU_PROVIDER / TIKU_ENDPOINT / TIKU_KEY / TIKU_MODEL / NOTIFY_URL
+#
+# config.ini 不入库，由本 workflow 用 TIKU_* secrets 现场生成，与 test.yml 完全一致
+#
+# 目录要求：本文件位于仓库 .github/workflows/，do_exam_auto.py、exam_slider.py 在仓库根
+
+run-name: 考试-177****6774
+name: exam
+
+on:
+  workflow_dispatch:      # 只保留手动/API 触发
+    inputs:
+      course_id:
+        description: '课程ID（留空则取 CHAOXING_COURSE_LIST 的第一个）'
+        required: false
+        default: ''
+      exam_id:
+        description: 'examId（留空则自动挑该课程第一场「待做」）'
+        required: false
+        default: ''
+      mode:
+        description: 'dry=只解析不交卷(第一场)；one=只做第一场并交卷；all=全部待做逐场串行交卷'
+        required: true
+        default: dry
+        type: choice
+        options:
+          - dry
+          - one
+          - all
+      gap:
+        description: 'mode=all 时两场之间的间隔秒数（另加 0~10s 随机抖动，防风控）'
+        required: false
+        default: '30'
+      limit:
+        description: 'mode=all 时最多做几场（留空=全部待做；先试就填 1）'
+        required: false
+        default: ''
+      provider:
+        description: '题库源，留空则用 TIKU_PROVIDER（如 AI,TikuGo）'
+        required: false
+        default: ''
+      headless:
+        description: '1=无头模式；留空=用 xvfb 虚拟屏（推荐）'
+        required: false
+        default: ''
+
+jobs:
+  Start:
+    runs-on: ubuntu-latest
+    timeout-minutes: 180
+
+    steps:
+      - name: 1. 拷贝代码
+        uses: actions/checkout@v4
+
+      - name: 2. 安装 Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.13'
+
+      - name: 3. 安装浏览器与虚拟屏
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq xvfb fonts-noto-cjk fonts-wqy-zenhei libnss3 libgbm1
+
+      - name: 4. 安装 Chrome
+        id: chrome
+        uses: browser-actions/setup-chrome@v1
+        with:
+          chrome-version: stable
+
+      - name: 5. 安装依赖
+        run: |
+          pip install -r ./requirements.txt
+          pip install selenium pillow numpy
+
+      - name: 6. 恢复缓存
+        uses: actions/cache@v4
+        with:
+          path: cache.json
+          key: tiku-cache-${{ github.run_id }}
+          restore-keys: tiku-cache-
+
+      - name: 7. 生成 config.ini
+        env:
+          TIKU_PROVIDER: ${{ secrets.TIKU_PROVIDER }}
+          TIKU_ENDPOINT: ${{ secrets.TIKU_ENDPOINT }}
+          TIKU_KEY: ${{ secrets.TIKU_KEY }}
+          TIKU_MODEL: ${{ secrets.TIKU_MODEL }}
+          NOTIFY_URL: ${{ secrets.NOTIFY_URL }}
+        run: |
+          cat > config.ini <<EOF
+          [tiku]
+          provider=$TIKU_PROVIDER
+          endpoint=$TIKU_ENDPOINT
+          key=$TIKU_KEY
+          model=$TIKU_MODEL
+          min_interval_seconds=5
+          http_proxy=
+          check_llm_connection=true
+          submit=true
+          cover_rate=0.8
+          delay=1.0
+          true_list=正确,对,√,是
+          false_list=错误,错,×,否,不对,不正确
+          [notification]
+          provider=Bark
+          url=$NOTIFY_URL
+          EOF
+          sed -i 's/^[[:space:]]*//' config.ini
+          rm -f config.ini.bak
+
+      - name: 8. exam
+        env:
+          CHAOXING_USERNAME: ${{ secrets.CHAOXING_USERNAME }}
+          CHAOXING_PASSWORD: ${{ secrets.CHAOXING_PASSWORD }}
+          CHAOXING_COURSE_LIST: ${{ secrets.CHAOXING_COURSE_LIST }}
+          TIKU_PROVIDER: ${{ secrets.TIKU_PROVIDER }}
+          CHROME_BIN: ${{ steps.chrome.outputs.chrome-path }}
+          HEADLESS: ${{ inputs.headless }}
+          PYTHONUNBUFFERED: '1'
+          TZ: Asia/Shanghai
+        run: |
+          set -o pipefail
+
+          COURSE="${{ inputs.course_id }}"
+          if [ -z "$COURSE" ]; then COURSE="$CHAOXING_COURSE_LIST"; fi
+          COURSE="${COURSE%%,*}"          # secret 里存的就是课程ID；若是 "id,id" 只取第一个
+          if [ -z "$COURSE" ]; then
+            echo "::error::没拿到课程ID，请填 course_id 输入项，或配置 secret CHAOXING_COURSE_LIST"
+            exit 1
+          fi
+          PROV="${{ inputs.provider }}"
+          if [ -z "$PROV" ]; then PROV="$TIKU_PROVIDER"; fi
+
+          ARGS=()
+          MODE="${{ inputs.mode }}"
+          if [ "$MODE" = "all" ]; then
+            # 全部待做考试，严格逐场串行，一场交完再下一场（不并发）
+            ARGS+=(--all --gap "${{ inputs.gap }}")
+            if [ -n "${{ inputs.limit }}" ]; then
+              ARGS+=(--limit "${{ inputs.limit }}")
+            fi
+          elif [ -n "${{ inputs.exam_id }}" ]; then
+            ARGS+=(-e "${{ inputs.exam_id }}")
+          else
+            ARGS+=(--auto)
+          fi
+          if [ "$MODE" = "dry" ]; then
+            ARGS+=(--dry)
+          fi
+          ARGS+=(-c "$COURSE" --provider "$PROV" --max 120)
+
+          echo "课程: $COURSE  题库: $PROV  模式: $MODE  参数: ${ARGS[*]}"
+          echo "浏览器: ${CHROME_BIN:-未设置，交给 Selenium Manager}"
+
+          if [ -n "$HEADLESS" ]; then
+            python do_exam_auto.py -u "$CHAOXING_USERNAME" -p "$CHAOXING_PASSWORD" "${ARGS[@]}" 2>&1 | tee run.log
+          else
+            xvfb-run -a --server-args="-screen 0 1280x900x24" \
+              python do_exam_auto.py -u "$CHAOXING_USERNAME" -p "$CHAOXING_PASSWORD" "${ARGS[@]}" 2>&1 | tee run.log
+          fi
+
+      - name: 9. 上传日志
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: exam-log-${{ inputs.mode }}-${{ github.run_number }}
+          path: |
+            run.log
+            _probe/paper/all_exams_summary.json
+            **/answers.json
+          if-no-files-found: warn
+          retention-days: 14
