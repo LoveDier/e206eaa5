@@ -232,7 +232,16 @@ MATH_FORMAT = load_math_format()
 
 
 def load_asr_config():
-    """读取 [asr] 配置；默认本地 faster-whisper，engine=off 可关闭"""
+    """读取 [asr] 配置；默认本地 faster-whisper，engine=off 可关闭
+
+    [asr]
+    engine=local      # local=本地 faster-whisper；remote=远程接口；off=关闭
+    model=base        # base 多语言（中英都能转）；只做英语听力可用 base.en 更快更准
+    language=auto     # auto=自动检测；en / zh / ja ...
+    device=cpu        # cpu / cuda
+    compute_type=int8 # int8 最省内存，CI 必选；有显卡可 float16
+    ffmpeg=           # 留空则用 PATH 里的 ffmpeg
+    """
     import configparser
     cfg = configparser.ConfigParser()
     try:
@@ -245,7 +254,8 @@ def load_asr_config():
         return None
     asr = {
         "engine": engine,
-        "model": (sec.get("model", "base.en") or "base.en").strip(),
+        "model": (sec.get("model", "base") or "base").strip(),
+        "language": (sec.get("language", "auto") or "auto").strip().lower(),
         "device": (sec.get("device", "cpu") or "cpu").strip(),
         "compute_type": (sec.get("compute_type", "int8") or "int8").strip(),
         "ffmpeg": (sec.get("ffmpeg", "") or "").strip(),
@@ -269,11 +279,15 @@ def _local_model(asr):
     global _WHISPER
     if _WHISPER is not None:
         return _WHISPER
-    os.environ.setdefault("HF_HOME", os.path.abspath("_hf"))
-    os.environ.setdefault("HUGGINGFACE_HUB_CACHE", os.path.join(os.path.abspath("_hf"), "hub"))
+    cache_dir = os.path.abspath("_hf")
+    os.makedirs(cache_dir, exist_ok=True)
+    os.environ.setdefault("HF_HOME", cache_dir)
     from faster_whisper import WhisperModel
-    print(f"    加载本地语音模型 {asr['model']}（首次会下载）...")
-    _WHISPER = WhisperModel(asr["model"], device=asr["device"], compute_type=asr["compute_type"])
+    print(f"    加载本地语音模型 {asr['model']}（首次会下载到 _hf/，之后走缓存）...")
+    _WHISPER = WhisperModel(
+        asr["model"], device=asr["device"], compute_type=asr["compute_type"],
+        download_root=os.path.join(cache_dir, "models"),
+    )
     return _WHISPER
 
 
@@ -347,9 +361,12 @@ def transcribe_media(sess, cx, host, objectid, asr):
         model = _local_model(asr)
         with wave.open(wav_path, "rb") as w:
             audio = np.frombuffer(w.readframes(w.getnframes()), dtype=np.int16).astype(np.float32) / 32768.0
-        segments, info = model.transcribe(audio, language="en", beam_size=5, vad_filter=True)
+        lang = (asr.get("language") or "auto").strip().lower()
+        extra = {} if lang in ("auto", "", "none") else {"language": lang}
+        segments, info = model.transcribe(audio, beam_size=5, vad_filter=True, **extra)
         text = " ".join(s.text.strip() for s in segments).strip()
-        print(f"    转写完成：{info.duration:.0f}s 音频 -> {len(text)} 字符")
+        print(f"    转写完成：{info.duration:.0f}s 音频 -> {len(text)} 字符"
+              f"（语言 {getattr(info, 'language', lang)}）")
         return text
     except Exception as e:
         print("    转写异常:", str(e)[:120])

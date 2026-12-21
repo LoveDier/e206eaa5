@@ -19,7 +19,10 @@ jobs:
           python-version: '3.13'
 
       - name: 3. 安装依赖
-        run: pip install -r ./requirements.txt
+        run: |
+          pip install -r ./requirements.txt
+          # 听力题音频转写：本地 faster-whisper（ctranslate2 后端，CPU int8 可跑）
+          pip install faster-whisper
 
       - name: 4. 恢复缓存
         uses: actions/cache@v4
@@ -28,7 +31,15 @@ jobs:
           key: tiku-cache-${{ github.run_id }}
           restore-keys: tiku-cache-
 
-      - name: 5. 生成 config.ini
+      - name: 5. 缓存语音模型
+        uses: actions/cache@v4
+        with:
+          # do_homework.py 把模型下到仓库根的 _hf/models
+          path: _hf
+          key: whisper-model-base-v1
+          restore-keys: whisper-model-
+
+      - name: 6. 生成 config.ini
         env:
           TIKU_PROVIDER: ${{ secrets.TIKU_PROVIDER }}
           TIKU_ENDPOINT: ${{ secrets.TIKU_ENDPOINT }}
@@ -50,13 +61,20 @@ jobs:
           delay=1.0
           true_list=正确,对,√,是
           false_list=错误,错,×,否,不对,不正确
+          [asr]
+          engine=local
+          model=base
+          language=auto
+          device=cpu
+          compute_type=int8
+          ffmpeg=
           [notification]
           provider=Bark
           url=$NOTIFY_URL
           EOF
           rm -f config.ini.bak
 
-      - name: 6. couse
+      - name: 7. couse
         env:
           CHAOXING_USERNAME: ${{ secrets.CHAOXING_USERNAME }}
           CHAOXING_PASSWORD: ${{ secrets.CHAOXING_PASSWORD }}
