@@ -34,7 +34,7 @@ on:
       mode:
         description: 'dry=只解析不交卷(第一场)；one=只做第一场并交卷；all=全部待做逐场串行交卷'
         required: true
-        default: dry
+        default: all
         type: choice
         options:
           - dry
