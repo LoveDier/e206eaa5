@@ -56,7 +56,21 @@ jobs:
           EOF
           rm -f config.ini.bak
 
-      - name: 6. couse
+      - name: 6. 输出出口 IP 与地区
+        run: |
+          echo "===== 出口 IP / 地区 ====="
+          echo "[1] ipinfo.io（IP + 国家/地区/城市/ISP）"
+          curl -fsS --max-time 15 https://ipinfo.io/json || echo "ipinfo.io 查询失败"
+          echo
+          echo "[2] myip.ipip.net（中文地区）"
+          curl -fsS --max-time 15 https://myip.ipip.net/ || echo "myip.ipip.net 查询失败"
+          echo
+          echo "[3] api.ipify.org（仅 IP）"
+          curl -fsS --max-time 15 https://api.ipify.org || echo "api.ipify.org 查询失败"
+          echo
+          echo "========================="
+
+      - name: 7. couse
         env:
           CHAOXING_USERNAME: ${{ secrets.CHAOXING_USERNAME }}
           CHAOXING_PASSWORD: ${{ secrets.CHAOXING_PASSWORD }}
