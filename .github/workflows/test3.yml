@@ -17,7 +17,7 @@
 #
 # 目录要求：本文件位于仓库 .github/workflows/，do_exam_auto.py、exam_slider.py 在仓库根
 
-run-name: 考试-131****6273
+run-name: 考试-136****0236
 name: exam
 
 on:
